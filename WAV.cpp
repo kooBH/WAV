@@ -168,10 +168,13 @@ int WAV::NewFile(const char *_file_name) {
     printf("WAV::NewFile::Failed to Open : %s\n", _file_name);
     exit(-1);
   }
+  // Clear isRead before writing the header: it may still be true when
+  // NewFile() is called on an object that previously opened a file
+  // (e.g. Normalize()), and WriteHeader() returns early while isRead.
+  isRead = false;
   WriteHeader();
   strcpy(file_name,_file_name);
   IsOpen = true;
-  isRead = false;
 
 
   return 0;
@@ -387,7 +390,10 @@ void WAV::ReadHeader() {
   }
   fread(data_id, sizeof(data_id), 1, fp);
 
-  if (strcmp(data_id, "data")) {
+  // data_id is a fixed 4-byte field, not NUL-terminated (the byte after
+  // it is data_size). strcmp() reads past it and misclassifies a normal
+  // "data" chunk whenever data_size's low byte is non-zero.
+  if (strncmp(data_id, "data", 4) != 0) {
     head_size += 4;
     fread(buffer4, sizeof(buffer4), 1, fp);
     fact_size = buffer4[0] | (buffer4[1] << 8) | (buffer4[2] << 16) | (buffer4[3] << 24);
@@ -894,7 +900,9 @@ const char* WAV::GetFileName() {
 /* channel wise normalization */
 void WAV::Normalize() {
   int cnt;
-  short *max;
+  // Peak must be int: abs(-32768) is 32768, which overflows a short
+  // and would make the scale factor negative.
+  int *max;
   float *rate;
 
   if (fmt_type != 1) {
@@ -907,8 +915,8 @@ void WAV::Normalize() {
 
   int n_sample = data_size / size_unit;
 
-  max = new short[channels];
-  memset(max, 0, sizeof(short) * channels);
+  max = new int[channels];
+  memset(max, 0, sizeof(int) * channels);
   rate = new float[channels];
   short* temp_buf = new short[n_sample];
   cnt = ReadUnit(temp_buf, n_sample);
@@ -923,12 +931,14 @@ void WAV::Normalize() {
 
   // Get Max
   for (int i = 0; i < cnt; i++) {
-    if (std::abs(temp_buf[i]) > max[i%channels])
-      max[i%channels] = std::abs(temp_buf[i]);
+    int peak = std::abs(static_cast<int>(temp_buf[i]));
+    if (peak > max[i%channels])
+      max[i%channels] = peak;
   }
-  // Normalize
+  // Normalize; a silent channel has peak 0 and must be left unchanged
+  // (dividing by it would produce inf/NaN).
   for(int i=0;i<channels;i++)
-    rate[i] = (float)((32767.0 /(float)max[i]));
+    rate[i] = max[i] > 0 ? (float)(32767.0 / (float)max[i]) : 1.0f;
 
 #pragma omp parallel for
     for (int i = 0; i < cnt; i++) {
